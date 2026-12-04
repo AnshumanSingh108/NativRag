@@ -30,9 +30,10 @@ benchmark paper is the source of the data and metrics, not a recipe to copy.
    the reference answer was retrieved.
 
 **Plan.**
-- Done: steps 1-3, the evaluation pipeline and the results-table script.
-- Next: run the full evaluation (6,180 questions) on a GPU machine, produce
-  the final results table, and fill it into this README.
+- Done: steps 1-4, including the full evaluation of all 6,180 test questions
+  (results in section 4 and `evaluation_results/`).
+- Next: look into the repetition-loop failures (90 answers hit the token
+  cap, mostly Hindi; see section 4).
 - Open options, not decided: a base-`llama3.2` baseline on the same RAG setup
   to show what fine-tuning adds; the Country PDF knowledge base as an extra
   source; the paper's LLM-as-judge and human evaluation; Bangla coverage
@@ -45,9 +46,9 @@ benchmark paper is the source of the data and metrics, not a recipe to copy.
 | Data, QA knowledge base (`qa_kb/`), retrieval, generation | Done |
 | LoRA adapter trained on a RunPod GPU (train + dev) | Done (`lora_adapter/`) |
 | Fine-tuned model registered in Ollama as `nativrag-finetuned` | Done (merge, GGUF Q8_0, `ollama create`) |
-| Evaluation script and results tables | Done, tested on 15 samples |
-| Full evaluation on all 6,180 test questions | **Not run yet** (about 65 h on CPU; use a GPU machine) |
-| Final results table | Waiting on the full run |
+| Evaluation script and results tables | Done (checkpoint/resume, token cap, empty-answer handling) |
+| Full evaluation on all 6,180 test questions | **Done** on a rented RTX 3080 Ti (about 1 hour, about $0.36) |
+| Final results table | Done, see section 4 and `evaluation_results/qa_nativrag-finetuned_table.*` |
 
 ## How it works
 
@@ -279,7 +280,10 @@ an empty string with `transformers` 5.
 takes about 65-80 s per Hindi question and 15-20 s per English question. That
 is roughly 65 hours for the full 6,180 questions (an estimate from the 15-question
 check; scoring adds more), so run the full evaluation on a GPU machine, or
-use `--sample-size N` (per country) for a subset.
+use `--sample-size N` (per country) for a subset. On a rented RTX 3080 Ti
+(RunPod Community cloud, $0.18/hr) the real full run took about 1 hour: roughly
+0.3 s per Qatar question, 0.5 s per Bangladesh question and 0.7 s per Hindi
+question, plus about 20 s for scoring.
 
 **Pipeline check (5 per country, 15 questions).** This only confirms the
 pipeline works; 15 samples are too few to judge quality.
@@ -297,7 +301,45 @@ earlier run with the stock Llama-3.2 template scored BERT-F1 0.7283 / BLEU
 temperature 0.3 the difference is within noise, and only 2 of 15 answers were
 identical between the runs, so it says nothing about which template is better.)
 
-The full-test-set results table is still to be produced.
+### Full test set results (6,180 questions)
+
+`nativrag-finetuned` (Q8_0) with the QA knowledge base, top-k 5, temperature
+0.3, at most 512 new tokens per answer, BERTScore with
+`bert-base-multilingual-cased`. Files: `evaluation_results/qa_nativrag-finetuned.json`
+(every question, answer and score) and `qa_nativrag-finetuned_table.md/.csv/.tex`.
+
+| Country | Language | N | BERT-P | BERT-R | BERT-F1 | BLEU | ROUGE-1 |
+|---|---|---|---|---|---|---|---|
+| Bangladesh | English | 1113 | 0.7688 | 0.7465 | 0.7565 | 0.1646 | 0.3729 |
+| India | Hindi | 2745 | 0.7166 | 0.7196 | 0.7160 | 0.0848 | 0.2321 |
+| Qatar | English | 2322 | 0.7657 | 0.7384 | 0.7507 | 0.1644 | 0.3596 |
+| **Overall** | - | 6180 | 0.7445 | 0.7315 | 0.7363 | 0.1291 | 0.3054 |
+
+By whether the reference answer appeared in the retrieved documents:
+
+| Reference answer | N | BERT-F1 | BLEU | ROUGE-1 |
+|---|---|---|---|---|
+| In retrieved context | 1054 | 0.8463 | 0.4859 | 0.5902 |
+| Not in retrieved context | 5126 | 0.7137 | 0.0557 | 0.2468 |
+
+Reading these numbers:
+- The 17% of questions whose reference answer was retrieved score far higher
+  (BERT-F1 0.846 against 0.714), because the model can copy the retrieved
+  training answer. Treat the 0.714 row as the closer estimate of answering from
+  knowledge.
+- Hindi is the weakest (BERT-F1 0.716, BLEU 0.085) against about 0.75 for the
+  two English sets. We did not run a base-`llama3.2` baseline, so these numbers
+  do not show what fine-tuning added.
+- **Repetition loops.** 90 answers (1.5%) hit the 512-token cap: 80 of 2,745
+  Hindi, 6 of 1,113 Bangladesh and 4 of 2,322 Qatar. They are degenerate
+  ("lungi, lungi, lungi, ..."), average 1,032 characters against 157 for the
+  rest, and score BERT-F1 0.565 against 0.739. They pull the overall BERT-F1
+  down by about 0.0025. This is a real failure mode of the model at
+  temperature 0.3 with no repetition penalty, and the cap only stops it from
+  hanging the run.
+- Not comparable to the paper's tables: retrieval, a 3B model and a 512-token
+  cap against its zero-shot Llama-3.1-8B setup; the paper's LLM-judge and
+  human evaluations were not run.
 
 Metrics per question: BERTScore precision / recall / F1
 (`bert-base-multilingual-cased`), ROUGE-1 F1 and sentence BLEU (0-1 scale,
@@ -357,8 +399,10 @@ The Country PDF knowledge base is built with
   the `answer_in_context` split when interpreting scores.
 - The registered model is Q8_0, not the exact trained bf16 weights. Its
   outputs were not compared against the unquantized merge.
-- The 15-sample check is only a pipeline check. No full-test-set result
-  exists yet.
+- The full-test-set numbers come from a single run at temperature 0.3, so
+  they would shift slightly on a rerun. There is no base-`llama3.2` baseline.
+- About 1.5% of answers (mostly Hindi) are repetition loops cut at the 512-token
+  cap; see section 4.
 - The chat template in `Modelfile` must stay in sync with
   `format_prompt` in `scripts/train_lora.py`. If it is removed, Ollama
   silently falls back to a ChatML template, which is wrong for Llama 3.
