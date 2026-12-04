@@ -27,6 +27,8 @@ import argparse
 import json
 import logging
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 
@@ -207,6 +209,7 @@ def run_evaluation(
     output_file: Optional[str] = "evaluation_results.json",
     resume: bool = True,
     use_retrieval: bool = True,
+    workers: int = 1,
 ):
     """
     Run generation on test samples and calculate BERT-F1, BLEU, ROUGE-1.
@@ -274,8 +277,6 @@ def run_evaluation(
             "from its own knowledge."
         )
 
-    generator = Generator(model_name=llm_model)
-
     # 2. Collect test samples
     all_samples: List[Dict[str, Any]] = []
 
@@ -335,91 +336,121 @@ def run_evaluation(
 
     failed = 0
 
-    # 3. Generate answers
-    try:
-        for idx, sample in enumerate(all_samples, 1):
-            query = (
-                sample.get("question")
-                or sample.get("input_query", "")
+    # One Generator per worker thread, because a Generator remembers why
+    # its last answer ended (last_done_reason). Retrieval is serialized
+    # behind a lock (it is fast); generation runs in parallel.
+    local = threading.local()
+    retrieve_lock = threading.Lock()
+
+    def process(idx: int, sample: Dict[str, Any]):
+        """Answer one question; returns (record, ok)."""
+
+        query = (
+            sample.get("question")
+            or sample.get("input_query", "")
+        )
+        ground_truth = sample.get("answer", "")
+
+        logger.info(
+            f"[{idx}/{len(all_samples)}] "
+            f"Query ({sample['country']}): {query[:70]}..."
+        )
+
+        ok = True
+        truncated = False
+        try:
+            if not hasattr(local, "generator"):
+                local.generator = Generator(model_name=llm_model)
+            generator = local.generator
+
+            if use_retrieval:
+                with retrieve_lock:
+                    retrieved_docs = retriever.retrieve(
+                        query, top_k=top_k
+                    )
+                generated_answer = generator.generate(
+                    query, retrieved_docs
+                )
+            else:
+                retrieved_docs = []
+                generated_answer = (
+                    generator.generate_without_retrieval(query)
+                )
+            # "length" = cut off at the max-new-tokens cap
+            truncated = (
+                getattr(generator, "last_done_reason", None)
+                == "length"
             )
-            ground_truth = sample.get("answer", "")
+        except Exception as e:
+            logger.error(
+                f"Error generating answer for query "
+                f"'{query}': {e}"
+            )
+            generated_answer = ""
+            retrieved_docs = []
+            ok = False
+
+        # Build source info (support both PDF and QA sources)
+        retrieved_sources = []
+        for doc in retrieved_docs:
+            meta = doc["metadata"]
+            source = meta.get(
+                "source_file",
+                meta.get("source_answer_url", ""),
+            )
+            retrieved_sources.append(source)
+
+        record = {
+            "data_id": sample.get("data_id"),
+            "country": sample.get("country"),
+            "query": query,
+            "ground_truth": ground_truth,
+            "generated_answer": generated_answer,
+            "retrieved_sources": retrieved_sources,
+            "answer_in_context": answer_in_context(
+                ground_truth, retrieved_docs
+            ),
+            "truncated": truncated,
+        }
+        return record, ok
+
+    # 3. Generate answers. Questions not already in the checkpoint go to
+    # a thread pool; results come back in the original question order, so
+    # the checkpoint, output order and resume behave the same for any
+    # number of workers.
+    pending = [
+        (idx, sample)
+        for idx, sample in enumerate(all_samples, 1)
+        if sample_key(sample) not in done
+    ]
+    pool = ThreadPoolExecutor(max_workers=max(1, workers))
+    try:
+        results = pool.map(lambda args: process(*args), pending)
+
+        for sample in all_samples:
             key = sample_key(sample)
 
             if key in done:
                 record = done[key]
-                predictions.append(record["generated_answer"])
-                references.append(record["ground_truth"])
-                detailed_records.append(record)
-                continue
-
-            logger.info(
-                f"[{idx}/{len(all_samples)}] "
-                f"Query ({sample['country']}): {query[:70]}..."
-            )
-
-            ok = True
-            truncated = False
-            try:
-                if use_retrieval:
-                    retrieved_docs = retriever.retrieve(
-                        query, top_k=top_k
+            else:
+                record, ok = next(results)
+                if not ok:
+                    failed += 1
+                elif ckpt is not None:
+                    # A failed question is NOT checkpointed, so a rerun
+                    # retries it instead of reusing an empty answer.
+                    ckpt.write(
+                        json.dumps(record, ensure_ascii=False) + "\n"
                     )
-                    generated_answer = generator.generate(
-                        query, retrieved_docs
-                    )
-                else:
-                    retrieved_docs = []
-                    generated_answer = (
-                        generator.generate_without_retrieval(query)
-                    )
-                # "length" = cut off at the max-new-tokens cap
-                truncated = (
-                    getattr(generator, "last_done_reason", None)
-                    == "length"
-                )
-            except Exception as e:
-                logger.error(
-                    f"Error generating answer for query "
-                    f"'{query}': {e}"
-                )
-                generated_answer = ""
-                retrieved_docs = []
-                ok = False
-                failed += 1
+                    ckpt.flush()
 
-            predictions.append(generated_answer)
-            references.append(ground_truth)
-
-            # Build source info (support both PDF and QA sources)
-            retrieved_sources = []
-            for doc in retrieved_docs:
-                meta = doc["metadata"]
-                source = meta.get(
-                    "source_file",
-                    meta.get("source_answer_url", ""),
-                )
-                retrieved_sources.append(source)
-
-            record = {
-                "data_id": sample.get("data_id"),
-                "country": sample.get("country"),
-                "query": query,
-                "ground_truth": ground_truth,
-                "generated_answer": generated_answer,
-                "retrieved_sources": retrieved_sources,
-                "answer_in_context": answer_in_context(
-                    ground_truth, retrieved_docs
-                ),
-                "truncated": truncated,
-            }
+            predictions.append(record["generated_answer"])
+            references.append(record["ground_truth"])
             detailed_records.append(record)
-
-            # A failed question is NOT checkpointed, so a rerun retries
-            # it instead of reusing an empty answer.
-            if ckpt is not None and ok:
-                ckpt.write(json.dumps(record, ensure_ascii=False) + "\n")
-                ckpt.flush()
     finally:
+        # Don't wait for queued questions if we are interrupted; the
+        # checkpoint already holds everything that was completed in order.
+        pool.shutdown(wait=False, cancel_futures=True)
         if ckpt is not None:
             ckpt.close()
 
@@ -675,6 +706,17 @@ def main():
     )
 
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help=(
+            "Questions sent to Ollama at the same time (default: 1). "
+            "On a GPU, 4-8 gives a large speedup; start Ollama with "
+            "OLLAMA_NUM_PARALLEL set to at least this value, or the "
+            "extra requests just queue."
+        ),
+    )
+    parser.add_argument(
         "--no-rag",
         action="store_true",
         help=(
@@ -726,6 +768,7 @@ def main():
         output_file=output_file,
         resume=not args.fresh,
         use_retrieval=not args.no_rag,
+        workers=args.workers,
     )
 
 

@@ -289,6 +289,15 @@ python -m scripts.make_results_table --input evaluation_results/<run>.json   # p
 python -m scripts.compare_runs     # evaluation_results/comparison.md/.csv/.tex
 ```
 
+`--workers N` sends N questions to Ollama at once (default 1). On a GPU this
+is a large speedup, because a small model is limited by memory bandwidth and
+Ollama batches concurrent requests: start the server with
+`OLLAMA_NUM_PARALLEL=N` (or more), otherwise the extra requests just queue.
+Results come back in question order, so the output, checkpoint and resume are
+the same for any N. It matters most without retrieval, where the base model
+writes long answers: one request at a time ran at 0.3 questions/s on an RTX
+A4000.
+
 `--no-rag` uses the same instructions without the references to documents and
 sends the bare question (`NO_RAG_SYSTEM_PROMPT` in `src/generator.py`). The
 fine-tuned model was trained only on prompts that contain retrieved documents,
