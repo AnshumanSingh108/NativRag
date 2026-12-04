@@ -30,6 +30,23 @@ SYSTEM_PROMPT = (
     "unrelated to the question."
 )
 
+# Same prompt without the language list. The fine-tuned model was trained on
+# SYSTEM_PROMPT and handles it, but base llama3.2 reads "English, Hindi, or
+# Bengali" as a hint and answers English questions about Bangladesh in
+# Bengali (59% of the first 643 answers, with the standard prompt). This
+# variant is the fairer prompt for evaluating the base model.
+SYSTEM_PROMPT_NO_LANGUAGE_LIST = SYSTEM_PROMPT.replace(
+    "- The documents may be in English, Hindi, or Bengali. "
+    "Answer in the same language as the user's question.\n",
+    "- Answer in the same language as the user's question.\n",
+)
+assert SYSTEM_PROMPT_NO_LANGUAGE_LIST != SYSTEM_PROMPT
+
+RAG_PROMPTS = {
+    "standard": SYSTEM_PROMPT,
+    "no-language-list": SYSTEM_PROMPT_NO_LANGUAGE_LIST,
+}
+
 
 def format_context(retrieved_documents):
     """Format retrieved documents as numbered, source-labelled blocks."""
@@ -50,7 +67,7 @@ def format_context(retrieved_documents):
     return "\n\n".join(context_texts)
 
 
-def build_messages(query, retrieved_documents):
+def build_messages(query, retrieved_documents, system_prompt=SYSTEM_PROMPT):
     """Build the system + user chat messages for one question."""
 
     user_message = (
@@ -60,7 +77,7 @@ def build_messages(query, retrieved_documents):
     )
 
     return [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_message},
     ]
 
@@ -140,10 +157,12 @@ class Generator:
         model_name=BASE_LLM_MODEL,
         temperature=GENERATION_TEMPERATURE,
         max_new_tokens=MAX_NEW_TOKENS,
+        system_prompt=SYSTEM_PROMPT,
     ):
         self.model_name = model_name
         self.temperature = temperature
         self.max_new_tokens = max_new_tokens
+        self.system_prompt = system_prompt
         # Why the last answer ended: "stop" (finished) or "length" (cut off
         # at max_new_tokens). None until generate() has run.
         self.last_done_reason = None
@@ -169,7 +188,9 @@ class Generator:
 
         response = ollama.chat(
             model=self.model_name,
-            messages=build_messages(query, retrieved_documents),
+            messages=build_messages(
+                query, retrieved_documents, self.system_prompt
+            ),
             options={
                 "temperature": self.temperature,
                 "num_predict": self.max_new_tokens,

@@ -36,7 +36,9 @@ from config import EVALUATION_RESULTS_DIR, SUPPORTED_COUNTRIES
 # (label, file name inside evaluation_results/)
 RUNS = [
     ("Fine-tuned + RAG", "qa_nativrag-finetuned.json"),
-    ("Base + RAG", "qa_llama3.2.json"),
+    # The base model is run with the 'no-language-list' RAG prompt: with the
+    # standard prompt it answers English questions in Bengali (see README).
+    ("Base + RAG", "qa_llama3.2_no-language-list.json"),
     ("Fine-tuned, no RAG", "norag_nativrag-finetuned.json"),
     ("Base, no RAG", "norag_llama3.2.json"),
 ]

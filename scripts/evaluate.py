@@ -58,7 +58,7 @@ from src.retriever import Retriever
 from src.generator import (
     Generator,
     NO_RAG_SYSTEM_PROMPT,
-    SYSTEM_PROMPT,
+    RAG_PROMPTS,
     resolve_model,
 )
 from src.metrics import rouge1_f1, sentence_bleu
@@ -216,6 +216,7 @@ def run_evaluation(
     resume: bool = True,
     use_retrieval: bool = True,
     workers: int = 1,
+    rag_prompt: str = "standard",
 ):
     """
     Run generation on test samples and calculate BERT-F1, BLEU, ROUGE-1.
@@ -312,11 +313,15 @@ def run_evaluation(
     partial_path = checkpoint_path(output_file)
     # Fingerprint of the system prompt in use: a checkpoint written with a
     # different prompt must not be resumed (answers would be mixed).
-    prompt_text = SYSTEM_PROMPT if use_retrieval else NO_RAG_SYSTEM_PROMPT
+    prompt_text = (
+        RAG_PROMPTS[rag_prompt] if use_retrieval else NO_RAG_SYSTEM_PROMPT
+    )
+    prompt_variant = rag_prompt if use_retrieval else "no-rag"
     prompt_sha = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()[:12]
     run_config = {
         "knowledge_base": kb_name,
         "retrieval": use_retrieval,
+        "prompt_variant": prompt_variant,
         "system_prompt_sha256": prompt_sha,
         "llm_model": llm_model,
         "top_k": top_k,
@@ -371,7 +376,10 @@ def run_evaluation(
         truncated = False
         try:
             if not hasattr(local, "generator"):
-                local.generator = Generator(model_name=llm_model)
+                local.generator = Generator(
+                    model_name=llm_model,
+                    system_prompt=RAG_PROMPTS[rag_prompt],
+                )
             generator = local.generator
 
             if use_retrieval:
@@ -600,6 +608,7 @@ def run_evaluation(
             "config": {
                 "knowledge_base": kb_name,
                 "retrieval": use_retrieval,
+                "prompt_variant": prompt_variant,
                 "system_prompt_sha256": prompt_sha,
                 "llm_model": llm_model,
                 "bert_model": bert_model,
@@ -729,6 +738,19 @@ def main():
         ),
     )
     parser.add_argument(
+        "--rag-prompt",
+        choices=sorted(RAG_PROMPTS),
+        default="standard",
+        help=(
+            "System prompt for RAG runs: 'standard' (the one the "
+            "fine-tuned model was trained on) or 'no-language-list' "
+            "(same text without the 'English, Hindi, or Bengali' list, "
+            "which makes base llama3.2 answer English questions in "
+            "Bengali). Non-standard prompts get their own default "
+            "output file name."
+        ),
+    )
+    parser.add_argument(
         "--no-rag",
         action="store_true",
         help=(
@@ -765,9 +787,14 @@ def main():
         llm_model = resolve_model(FINETUNED_LLM_MODEL)
 
     prefix = "norag" if args.no_rag else args.kb
+    suffix = (
+        ""
+        if args.no_rag or args.rag_prompt == "standard"
+        else f"_{args.rag_prompt}"
+    )
     output_file = args.output or str(
         EVALUATION_RESULTS_DIR
-        / f"{prefix}_{llm_model.replace(':', '-')}.json"
+        / f"{prefix}_{llm_model.replace(':', '-')}{suffix}.json"
     )
 
     run_evaluation(
@@ -781,6 +808,7 @@ def main():
         resume=not args.fresh,
         use_retrieval=not args.no_rag,
         workers=args.workers,
+        rag_prompt=args.rag_prompt,
     )
 
 

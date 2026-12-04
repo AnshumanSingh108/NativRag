@@ -280,7 +280,8 @@ questions, temperature 0.3 and 512-token cap:
 ```bash
 # with retrieval (default); the base model is Ollama's llama3.2 (Q4_K_M)
 python -m scripts.evaluate --kb qa --sample-size 0 --llm-model nativrag-finetuned
-python -m scripts.evaluate --kb qa --sample-size 0 --llm-model llama3.2
+python -m scripts.evaluate --kb qa --sample-size 0 --llm-model llama3.2 \
+    --rag-prompt no-language-list     # output qa_llama3.2_no-language-list.json
 # without retrieval: no KB, no documents (output norag_<model>.json)
 python -m scripts.evaluate --no-rag --sample-size 0 --llm-model nativrag-finetuned
 python -m scripts.evaluate --no-rag --sample-size 0 --llm-model llama3.2
@@ -308,7 +309,24 @@ list was removed, and the answers generated with the first prompt (about 60
 questions of a partial run) were discarded, not scored. Each run's checkpoint
 and saved config now carry a fingerprint of the system prompt
 (`system_prompt_sha256`), and a checkpoint written with a different prompt is
-refused on resume. The
+refused on resume.
+
+**Base model + RAG uses a different prompt from the fine-tuned model.** The
+standard RAG prompt (the one the adapter was trained on, `SYSTEM_PROMPT`)
+contains the same line, "The documents may be in English, Hindi, or Bengali".
+With it, base `llama3.2` answered English questions about Bangladesh in Bengali:
+379 of the first 643 answers (59%), 416 of them cut at the token cap. The
+retrieved documents were not the cause (4,726 of the 4,761 Bangladesh training
+questions are in English, and none of the 1,113 Bangladesh test questions is in
+Bengali); the prompt text was. That run was stopped and its partial answers are
+not scored. Base + RAG is evaluated with `--rag-prompt no-language-list`
+(`SYSTEM_PROMPT_NO_LANGUAGE_LIST`: the same text with that line reduced to
+"Answer in the same language as the user's question"), while the fine-tuned
+model keeps the standard prompt it was trained on. So the fine-tuning comparison
+with retrieval is between a model on its training prompt and a base model on a
+prompt adjusted for it; the fine-tuned model would only be disadvantaged by any
+change to its prompt. `config.prompt_variant` in each run file records which
+prompt was used. The
 fine-tuned model was trained only on prompts that contain retrieved documents,
 so its no-RAG run is out of distribution by design. `compare_runs.py` reports
 paired differences per question with bootstrap 95% confidence intervals over
