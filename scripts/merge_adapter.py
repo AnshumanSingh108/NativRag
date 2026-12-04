@@ -82,6 +82,18 @@ def main():
         default=None,
         help="HF repo of the base model (default: from adapter_config)",
     )
+    parser.add_argument(
+        "--base-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Use an already downloaded copy of the base model (a folder "
+            "with the .safetensors shards and config/tokenizer files) "
+            "instead of downloading it. Useful when the Hugging Face "
+            "download is slow or stalls, e.g. fetch the shards with a "
+            "multi-connection downloader such as aria2c."
+        ),
+    )
     args = parser.parse_args()
 
     cfg, pairs, scale = load_adapter(args.adapter)
@@ -91,13 +103,21 @@ def main():
         f"r={cfg['r']}, alpha={cfg['lora_alpha']}, scale={scale}"
     )
 
-    logger.info(f"Downloading base model {base_repo} (cached after)...")
-    base_dir = Path(
-        snapshot_download(
-            base_repo,
-            allow_patterns=["*.safetensors", "*.json", "*.jinja"],
+    if args.base_dir:
+        base_dir = args.base_dir
+        if not any(base_dir.glob("*.safetensors")):
+            raise FileNotFoundError(
+                f"No .safetensors files in --base-dir {base_dir}"
+            )
+        logger.info(f"Using local base model at {base_dir}")
+    else:
+        logger.info(f"Downloading base model {base_repo} (cached after)...")
+        base_dir = Path(
+            snapshot_download(
+                base_repo,
+                allow_patterns=["*.safetensors", "*.json", "*.jinja"],
+            )
         )
-    )
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     merged_count = 0
