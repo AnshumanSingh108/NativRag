@@ -35,7 +35,8 @@ benchmark paper is the source of the data and metrics, not a recipe to copy.
   retrieval); results in section 4 and `evaluation_results/`.
 - Next: look into the repetition-loop failures (90 fine-tuned answers hit the
   token cap, mostly Hindi), and into why base `llama3.2` answers about 28% of
-  English questions in Hindi when retrieval returns Hindi documents (section 4).
+  English questions in Hindi or Bengali when retrieval returns Hindi documents
+  (section 4).
 - Open options, not decided: controls that would tighten the base-model
   comparison (base on the same Q8_0 quantization and chat template, a stronger
   language instruction for the base prompt, repeated runs); the Country PDF
@@ -50,10 +51,11 @@ benchmark paper is the source of the data and metrics, not a recipe to copy.
 | Data, QA knowledge base (`qa_kb/`), retrieval, generation | Done |
 | LoRA adapter trained on a RunPod GPU (train + dev) | Done (`lora_adapter/`) |
 | Fine-tuned model registered in Ollama as `nativrag-finetuned` | Done (merge, GGUF Q8_0, `ollama create`) |
-| Evaluation script and results tables | Done (checkpoint/resume, token cap, empty-answer handling) |
-| Full evaluation on all 6,180 test questions | **Done** on a rented RTX 3080 Ti (about 1 hour, about $0.36) |
+| Evaluation script and results tables | Done (checkpoint/resume, token cap, empty-answer handling, no-RAG mode, parallel workers, prompt variants) |
+| Full evaluation on all 6,180 test questions | **Done** on a rented RTX 3080 Ti (about 1 hour of generation; the whole GPU session cost about $0.36) |
 | Final results table | Done, see section 4 and `evaluation_results/qa_nativrag-finetuned_table.*` |
-| Ablations: base model, and no retrieval (3 more full runs) | **Done** on a rented RTX A4000, with a 4-way comparison in `evaluation_results/comparison.*` |
+| Ablations: base model, and no retrieval (3 more full runs) | **Done** on a rented RTX A4000 (about 4.3 hours, about $0.77), with a 10-table comparison in `evaluation_results/comparison.*` |
+| Example-level comparison (15 questions x 4 approaches) | Done, `evaluation_results/output_comparison.*` |
 
 ## How it works
 
@@ -84,9 +86,9 @@ question -> embed (multilingual mpnet) -> top-k retrieval from qa_kb/ (ChromaDB)
 | `scripts/build_finetune_data.py` | Build the chat-format fine-tuning data (train + dev, with retrieved context) |
 | `scripts/train_lora.py` | Train the LoRA adapter (CUDA GPU) |
 | `scripts/merge_adapter.py` | Merge the LoRA adapter into the base model (CPU, low memory) |
-| `scripts/evaluate.py` | Run RAG on the test set and score it |
+| `scripts/evaluate.py` | Run a model on the test set, with or without retrieval, and score it (checkpoint/resume, `--no-rag`, `--workers`, `--rag-prompt`) |
 | `scripts/make_results_table.py` | Turn a run JSON into Markdown / CSV / LaTeX tables |
-| `scripts/compare_runs.py` | Side-by-side table of several runs plus paired bootstrap confidence intervals for the differences |
+| `scripts/compare_runs.py` | Ten tables comparing the runs (setup, every metric overall and by country, score distributions, retrieval split, output behaviour, language mismatches, paired differences with bootstrap confidence intervals, per-question winners) as Markdown / CSV / LaTeX / JSON |
 | `scripts/build_output_comparison.py` | Reference answer next to the four approaches' answers, with scores, for a few test questions per country (table, LaTeX, JSON, CSV) |
 | `data/<country>/` | MultiNativQA `train` / `dev` / `test` splits |
 | `qa_documents/` | Processed train QA pairs used to build `qa_kb/` |
@@ -94,7 +96,7 @@ question -> embed (multilingual mpnet) -> top-k retrieval from qa_kb/ (ChromaDB)
 | `lora_adapter/` | Trained LoRA adapter, about 400 MB (git-ignored, with `lora_adapter.tar` as a backup copy). Input to the merge; keep it, since retraining costs GPU hours |
 | `models/` | `nativrag-q8_0.gguf`, the merged model Ollama imports (git-ignored, 3.4 GB) |
 | `Modelfile` | Working Ollama Modelfile for the GGUF: template, system prompt, parameters (tracked) |
-| `evaluation_results/` | Evaluation runs and their tables |
+| `evaluation_results/` | Per run: `<run>.json` plus `<run>_table.md/.csv/.tex`; `comparison.*` (10 tables across runs); `output_comparison.*` (example-level) |
 | `docs/` | The MultiNativQA paper (git-ignored) |
 
 ## Setup
@@ -261,8 +263,9 @@ file.
 `<output>.partial.jsonl` (for example
 `evaluation_results/qa_nativrag-finetuned.partial.jsonl`) as soon as it exists.
 If a run dies, rerun the same command and it skips every question already
-saved. The file records the run settings (model, KB, top-k, countries,
-sample size) and the script refuses to resume with different ones; use
+saved. The file records the run settings (model, retrieval on or off, KB,
+top-k, countries, sample size, and a fingerprint of the system prompt) and the
+script refuses to resume with different ones; use
 `--fresh` to discard the checkpoint and start over. A question whose
 generation fails is not checkpointed, so a rerun retries it. BERTScore, BLEU
 and ROUGE are computed once at the end, and the checkpoint is deleted after
@@ -274,8 +277,8 @@ template under the same model name, so use `--fresh` after changing those.
 (512, in `config.py`). Without a cap, a rare repetition loop never stops: on
 the GPU run one answer reached 7,000+ tokens and would have hung the whole
 evaluation, although the same question finished normally in three other
-tries at temperature 0.3. Reference answers average about 35 words, so the cap
-is generous. Each sample records `truncated` (cut at the cap), and the
+tries at temperature 0.3. Reference answers average about 32 words in this test
+set (the paper reports about 35), so the cap is generous. Each sample records `truncated` (cut at the cap), and the
 summary reports `truncated_answers`; a high count would mean the cap is hiding
 a problem.
 
@@ -293,7 +296,7 @@ python -m scripts.evaluate --no-rag --sample-size 0 --llm-model nativrag-finetun
 python -m scripts.evaluate --no-rag --sample-size 0 --llm-model llama3.2
 
 python -m scripts.make_results_table --input evaluation_results/<run>.json   # per run
-python -m scripts.compare_runs     # evaluation_results/comparison.md/.csv/.tex
+python -m scripts.compare_runs     # evaluation_results/comparison.md/.csv/.tex/.json (10 tables)
 ```
 
 `--workers N` sends N questions to Ollama at once (default 1). On a GPU this
@@ -306,7 +309,9 @@ writes long answers: one request at a time ran at 0.3 questions/s on an RTX
 A4000.
 
 `--no-rag` uses the same instructions without the references to documents and
-sends the bare question (`NO_RAG_SYSTEM_PROMPT` in `src/generator.py`). A first
+sends the bare question (`NO_RAG_SYSTEM_PROMPT` in `src/generator.py`). The
+fine-tuned model was trained only on prompts that contain retrieved documents,
+so its no-RAG run is out of distribution by design. A first
 version of that prompt listed "English, Hindi, or Bengali" as possible
 languages; the base model, with no documents to anchor it, then answered
 English questions about Bangladesh in Bengali (and hit the token cap, since
@@ -329,17 +334,24 @@ not scored. Base + RAG is evaluated with `--rag-prompt no-language-list`
 (`SYSTEM_PROMPT_NO_LANGUAGE_LIST`: the same text with that line reduced to
 "Answer in the same language as the user's question"), while the fine-tuned
 model keeps the standard prompt it was trained on. So the fine-tuning comparison
-with retrieval is between a model on its training prompt and a base model on a
-prompt adjusted for it; the fine-tuned model would only be disadvantaged by any
-change to its prompt. `config.prompt_variant` in each run file records which
-prompt was used. The
-fine-tuned model was trained only on prompts that contain retrieved documents,
-so its no-RAG run is out of distribution by design. `compare_runs.py` reports
-paired differences per question with bootstrap 95% confidence intervals over
-the test questions; it does not capture run-to-run randomness from temperature
-0.3 (one run per cell). The base model runs with its own stock chat template
-and a Q4_K_M quantization, against the training-format template and Q8_0 for
-the fine-tuned model, so the base comparison also includes those differences.
+with retrieval is between a model on the prompt it was trained on and a base
+model on a prompt adjusted for it. The fine-tuned model keeps its training
+prompt because changing it would put it out of distribution.
+`config.prompt_variant` in each run file records which prompt was used (run
+files written before that field existed show it as missing; they used the
+standard prompt, or the no-RAG prompt for `retrieval: false`).
+
+`compare_runs.py` builds ten tables from the four run files (`comparison.md`,
+`.csv`, `.tex`, `.json`): the runs' setup; every metric overall and by country;
+score distributions with bootstrap confidence intervals; the retrieval split;
+output behavior (length, token-cap hits, language of the answer); language
+mismatches; paired differences between runs overall and by country for every
+metric, with how often each side wins; and which run wins each question. The
+paired confidence intervals are bootstrap 95% intervals over the test questions
+and do not capture run-to-run randomness from temperature 0.3 (one run per
+cell). The bootstrap is seeded, so a build is reproducible, but the endpoints
+depend on the seed and on the order the tables are built, so changing the
+script can move them in the last digit; the means do not move.
 
 **Empty answers.** An empty answer or reference is scored 0.0 for BERTScore
 and excluded from the BERTScore call, because `bert_score` 0.3.13 crashes on
@@ -400,7 +412,7 @@ Reading these numbers:
   two English sets. What fine-tuning added is measured in the ablation below.
 - **Repetition loops.** 90 answers (1.5%) hit the 512-token cap: 80 of 2,745
   Hindi, 6 of 1,113 Bangladesh and 4 of 2,322 Qatar. They are degenerate
-  ("lungi, lungi, lungi, ..."), average 1,032 characters against 157 for the
+  ("lungi, lungi, lungi, ..."), average 1,032 characters against 158 for the
   rest, and score BERT-F1 0.565 against 0.739. They pull the overall BERT-F1
   down by about 0.0025. This is a real failure mode of the model at
   temperature 0.3 with no repetition penalty, and the cap only stops it from
@@ -414,7 +426,10 @@ Reading these numbers:
 Four runs, all with temperature 0.3, a 512-token cap, top-5 retrieval where
 retrieval is used, and the same scoring. Files:
 `evaluation_results/<run>.json` and `<run>_table.md/.csv/.tex` for each, plus
-`comparison.md/.csv/.tex`.
+`comparison.md/.csv/.tex/.json` with all ten comparison tables (every metric
+overall and by country, distributions, retrieval split, output behavior,
+language mismatches, paired differences, per-question winners). The tables
+below are the headline results from them.
 
 | Run | BERT-F1 | BLEU | ROUGE-1 | BERT-F1 Bangladesh / India / Qatar | Capped at 512 | Same language as question |
 |---|---|---|---|---|---|---|
@@ -427,21 +442,27 @@ Paired differences per question (A minus B), BERT-F1 with a bootstrap 95%
 confidence interval over the test questions (all intervals exclude 0 unless
 noted):
 
-| Contrast | BERT-F1 difference | BLEU | ROUGE-1 |
-|---|---|---|---|
-| Fine-tuning effect, with RAG (fine-tuned + RAG vs base + RAG) | +0.088 [+0.086, +0.091] | +0.102 | +0.168 |
-| Fine-tuning effect, no RAG | +0.073 [+0.071, +0.074] | +0.029 | +0.113 |
-| RAG effect, fine-tuned model | +0.032 [+0.029, +0.034] | +0.090 | +0.077 |
-| RAG effect, base model | +0.016 [+0.015, +0.018] | +0.016 | +0.022 |
+| Contrast | BERT-F1 difference | BLEU | ROUGE-1 | A has the higher BERT-F1 on |
+|---|---|---|---|---|
+| Fine-tuning effect, with RAG (fine-tuned + RAG vs base + RAG) | +0.088 [+0.086, +0.090] | +0.102 | +0.168 | 85.5% of questions |
+| Fine-tuning effect, no RAG | +0.073 [+0.071, +0.074] | +0.029 | +0.113 | 90.1% |
+| RAG effect, fine-tuned model | +0.032 [+0.029, +0.034] | +0.090 | +0.077 | 57.9% |
+| RAG effect, base model | +0.016 [+0.015, +0.018] | +0.016 | +0.022 | 60.3% |
 
 What the ablation shows:
 - **Fine-tuning is the larger effect.** It adds about 0.07 BERT-F1 without
   retrieval and 0.09 with it, and the difference is positive in every country.
   Retrieval adds about 0.03 for the fine-tuned model, though much more on BLEU
   and ROUGE.
+- **Per question, the fine-tuned model wins most of the time.** It has the
+  higher BERT-F1 on 85.5% of questions with retrieval and 90.1% without. Taking
+  the best of all four runs per question, the winners are fine-tuned + RAG on
+  53.6% of questions, fine-tuned without RAG on 38.4%, base + RAG on 6.8% (10.6%
+  of the Hindi ones) and base without RAG on 1.7% (ties count for each tied run).
 - **The base model barely benefits from retrieval** (+0.016), and not at all
-  on English: for Bangladesh the difference is -0.008 [-0.012, -0.004] and for
-  Qatar -0.001 (interval includes 0). It helps on Hindi (India, +0.041).
+  on English: for Bangladesh the difference is -0.0078 [-0.0115, -0.0042] and for
+  Qatar -0.0009 [-0.0033, +0.0015] (interval includes 0). It helps on Hindi
+  (India, +0.0408 [+0.0385, +0.0431]).
 - **Language following is a large difference.** The index mixes English and
   Hindi answers, so retrieval often returns Hindi documents for an English
   question. The fine-tuned model still answers in the question's language
@@ -483,8 +504,9 @@ template, try a stronger language instruction for it, and repeat each run. These
 are listed under "Open options" in the plan above and have not been run.
 
 Setup of these runs: a rented RTX A4000 (RunPod Community cloud, $0.17/hr), 8
-parallel requests to Ollama (`--workers 8`), about 4 hours in total including
-setup, about $0.70.
+parallel requests to Ollama (`--workers 8`), about 4.3 hours in total including
+setup, about $0.77. Together with the earlier full run ($0.36) the project's GPU
+spend was about $1.13.
 
 #### Example-level comparison (15 questions x 4 approaches)
 
@@ -520,9 +542,13 @@ Metrics per question: BERTScore precision / recall / F1
 Unicode-aware tokenization so Hindi is handled correctly).
 
 Output: one JSON per run in `evaluation_results/`, named
-`<kb>_<model>.json` (for example `qa_nativrag-finetuned.json`). It holds the
-run config, a summary and every sample (query, reference, generated answer,
-retrieved sources, all scores, and `answer_in_context`).
+`<kb>_<model>.json` (for example `qa_nativrag-finetuned.json`),
+`norag_<model>.json` for `--no-rag` runs, and `<kb>_<model>_<prompt>.json` for a
+non-standard `--rag-prompt` (for example `qa_llama3.2_no-language-list.json`).
+It holds the run config (including `retrieval`, `prompt_variant` and
+`system_prompt_sha256`), a summary and every sample (query, reference,
+generated answer, retrieved sources, all scores, `answer_in_context` and
+`truncated`).
 
 `answer_in_context` records whether the reference answer appears verbatim in
 the retrieved documents. Scores are reported both overall and split by this
@@ -532,24 +558,25 @@ retrieved training answer rather than answering from knowledge.
 ## 5. Build the results tables
 
 ```bash
-python -m scripts.make_results_table
-# or: --input evaluation_results/<run>.json
+python -m scripts.make_results_table        # one run; --input evaluation_results/<run>.json
+python -m scripts.compare_runs              # all four runs side by side (10 tables)
+python -m scripts.build_output_comparison   # reference + the four answers, 15 questions
 ```
 
-Writes, next to the run JSON, `<run>_table.md`, `<run>_table.csv` and
-`<run>_table.tex`:
+`make_results_table` writes, next to the run JSON, `<run>_table.md`,
+`<run>_table.csv` and `<run>_table.tex`:
 
 - Main table: one row per country (Bangladesh/English, India/Hindi,
   Qatar/English) plus Overall, with N, BERT-P, BERT-R, BERT-F1, BLEU,
   ROUGE-1. Overall is the mean over all samples.
-- Second table: overall scores split by `answer_in_context`.
+- Second table: overall scores split by `answer_in_context` (left out for
+  `--no-rag` runs, where it does not apply).
 
 Nothing in `evaluation_results/` is git-ignored: the `.gitignore` rule
 `evaluation_results*.json` matches files named like that in the project root,
-not files inside the folder. A run JSON holds every sample, about 35 KB per
-15 questions, so a full run is on the order of 15 MB. Decide whether to
-commit the JSONs or ignore them (for example `evaluation_results/*.json`) and
-commit only the tables.
+not files inside the folder. The run JSONs hold every sample (about 7 to 24 MB
+each for a full run) and are committed together with the tables, about 65 MB
+for everything in the folder.
 
 ## Chat
 
@@ -576,8 +603,16 @@ The Country PDF knowledge base is built with
 - The full-test-set numbers come from a single run at temperature 0.3, so
   they would shift slightly on a rerun. The confidence intervals in the
   comparison cover only the sampling of test questions, not that randomness.
-- About 1.5% of answers (mostly Hindi) are repetition loops cut at the 512-token
-  cap; see section 4.
+- About 1.5% of the fine-tuned + RAG answers (mostly Hindi) are repetition loops
+  cut at the 512-token cap; see section 4.
+- The comparison between the fine-tuned and base models is not tightly
+  controlled: the prompt (RAG runs), quantization and chat template differ, and
+  part of the fine-tuning effect is answer style and language discipline (see
+  section 4).
+- "Same language as the question" is judged by writing system (Latin,
+  Devanagari, Bengali), not by a language detector.
+- The `.tex` files were not compiled (no LaTeX installation was available where
+  they were generated); their structure was checked by tests.
 - The chat template in `Modelfile` must stay in sync with
   `format_prompt` in `scripts/train_lora.py`. If it is removed, Ollama
   silently falls back to a ChatML template, which is wrong for Llama 3.
