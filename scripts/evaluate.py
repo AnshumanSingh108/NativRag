@@ -343,12 +343,18 @@ def run_evaluation(
             )
 
             ok = True
+            truncated = False
             try:
                 retrieved_docs = retriever.retrieve(
                     query, top_k=top_k
                 )
                 generated_answer = generator.generate(
                     query, retrieved_docs
+                )
+                # "length" = cut off at the max-new-tokens cap
+                truncated = (
+                    getattr(generator, "last_done_reason", None)
+                    == "length"
                 )
             except Exception as e:
                 logger.error(
@@ -383,6 +389,7 @@ def run_evaluation(
                 "answer_in_context": answer_in_context(
                     ground_truth, retrieved_docs
                 ),
+                "truncated": truncated,
             }
             detailed_records.append(record)
 
@@ -497,6 +504,8 @@ def run_evaluation(
     print(f"Mean BERT F1 Score      : {mean_f1:.4f}")
     print(f"Mean ROUGE-1 F1         : {mean_rouge1:.4f}")
     print(f"Mean BLEU               : {mean_bleu:.4f}")
+    n_truncated = sum(1 for i in detailed_records if i.get("truncated"))
+    print(f"Answers cut at token cap: {n_truncated}")
     print("-" * 60)
     print(
         f"  {'Per-country':<14}{'BERT-F1':>9}{'BLEU':>9}"
@@ -535,6 +544,7 @@ def run_evaluation(
                 "mean_f1": mean_f1,
                 "mean_rouge1_f1": mean_rouge1,
                 "mean_bleu": mean_bleu,
+                "truncated_answers": n_truncated,
                 "country_f1": {
                     k: float(np.mean(v))
                     for k, v in country_f1.items()

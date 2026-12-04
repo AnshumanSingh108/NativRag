@@ -6,7 +6,7 @@ import ollama
 
 # Add project root to path for config import
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from config import BASE_LLM_MODEL, GENERATION_TEMPERATURE
+from config import BASE_LLM_MODEL, GENERATION_TEMPERATURE, MAX_NEW_TOKENS
 
 logger = logging.getLogger(__name__)
 
@@ -112,9 +112,14 @@ class Generator:
         self,
         model_name=BASE_LLM_MODEL,
         temperature=GENERATION_TEMPERATURE,
+        max_new_tokens=MAX_NEW_TOKENS,
     ):
         self.model_name = model_name
         self.temperature = temperature
+        self.max_new_tokens = max_new_tokens
+        # Why the last answer ended: "stop" (finished) or "length" (cut off
+        # at max_new_tokens). None until generate() has run.
+        self.last_done_reason = None
 
     def generate(self, query, retrieved_documents):
         """
@@ -129,6 +134,7 @@ class Generator:
         """
 
         if not retrieved_documents:
+            self.last_done_reason = "stop"
             return (
                 "I could not find any relevant information "
                 "to answer your question."
@@ -137,7 +143,11 @@ class Generator:
         response = ollama.chat(
             model=self.model_name,
             messages=build_messages(query, retrieved_documents),
-            options={"temperature": self.temperature},
+            options={
+                "temperature": self.temperature,
+                "num_predict": self.max_new_tokens,
+            },
         )
+        self.last_done_reason = response.get("done_reason")
 
         return response["message"]["content"]

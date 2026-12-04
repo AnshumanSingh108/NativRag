@@ -46,6 +46,10 @@ EMBEDDING_MODEL_NAME = (
 BASE_LLM_MODEL = "llama3.2"
 FINETUNED_LLM_MODEL = "nativrag-finetuned"
 GENERATION_TEMPERATURE = 0.3
+# Hard cap on generated tokens per answer. Without it, a rare repetition loop
+# never stops (7,000+ tokens for one question on the GPU run) and hangs an
+# evaluation. Reference answers average ~35 words, so 512 is generous.
+MAX_NEW_TOKENS = 512
 
 # ── PDF chunking defaults ─────────────────────────────────────
 PDF_CHUNK_SIZE = 1000      # characters per chunk

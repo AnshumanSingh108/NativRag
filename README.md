@@ -174,9 +174,15 @@ and base do not match. It needs only `torch`, `safetensors` and
 python -m scripts.merge_adapter --output-dir <dir>/merged
 ```
 
-If the download stalls, stop it and rerun. Setting `HF_HUB_DISABLE_XET=1`
-(plain HTTPS) was more reliable here. A rerun may restart the big shard
-rather than resume it.
+If the Hugging Face download is slow or stalls, fetch the two `.safetensors`
+shards and the config/tokenizer files yourself and pass `--base-dir <folder>`
+to skip the download. A single connection to huggingface.co was throttled to
+~2 MB/s and stalled on both a home PC and a rented GPU host, while
+`aria2c -x16 -s16 -c <resolve URL>` (16 parallel connections, resumable)
+reached ~60 MB/s. Verify the shards against the SHA-256 values shown by
+`https://huggingface.co/api/models/<repo>?blobs=true`. Setting
+`HF_HUB_DISABLE_XET=1` (plain HTTPS) is also worth trying, but a rerun may
+restart the big shard rather than resume it.
 
 **b) Convert the merged model to GGUF (Q8_0, about 3.4 GB)** with llama.cpp's
 official converter. It is not part of this repo: clone it into a scratch
@@ -255,6 +261,15 @@ and ROUGE are computed once at the end, and the checkpoint is deleted after
 the final results file is written (it is kept if any question failed). A
 checkpoint does not know about changes to the model weights or the Modelfile
 template under the same model name, so use `--fresh` after changing those.
+
+**Answer length cap.** `Generator` limits each answer to `MAX_NEW_TOKENS`
+(512, in `config.py`). Without a cap, a rare repetition loop never stops: on
+the GPU run one answer reached 7,000+ tokens and would have hung the whole
+evaluation, although the same question finished normally in three other
+tries at temperature 0.3. Reference answers average about 35 words, so the cap
+is generous. Each sample records `truncated` (cut at the cap), and the
+summary reports `truncated_answers`; a high count would mean the cap is hiding
+a problem.
 
 **Empty answers.** An empty answer or reference is scored 0.0 for BERTScore
 and excluded from the BERTScore call, because `bert_score` 0.3.13 crashes on
