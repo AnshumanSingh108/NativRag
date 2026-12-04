@@ -73,11 +73,14 @@ NO_RAG_SYSTEM_PROMPT = (
     "and civic procedures.\n\n"
     "Instructions:\n"
     "- Give a clear, detailed, and helpful answer.\n"
-    "- The question may be in English, Hindi, or Bengali. "
-    "Answer in the same language as the user's question.\n"
+    "- Answer in the same language as the user's question.\n"
     "- If the answer involves step-by-step instructions, "
     "present them clearly."
 )
+# Note: an earlier version listed "English, Hindi, or Bengali" here. With no
+# documents to anchor it, the base model then answered English questions about
+# Bangladesh in Bengali (which also tokenizes very badly and hits the token
+# cap). The test sets only contain English and Hindi, so no list is given.
 
 
 def build_messages_no_rag(query):

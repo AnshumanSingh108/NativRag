@@ -24,6 +24,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import sys
@@ -54,7 +55,12 @@ from config import (
 from src.embeddings import EmbeddingModel
 from src.vector_store import VectorStore
 from src.retriever import Retriever
-from src.generator import Generator, resolve_model
+from src.generator import (
+    Generator,
+    NO_RAG_SYSTEM_PROMPT,
+    SYSTEM_PROMPT,
+    resolve_model,
+)
 from src.metrics import rouge1_f1, sentence_bleu
 
 logging.basicConfig(
@@ -304,9 +310,14 @@ def run_evaluation(
     # Checkpoint: every generated answer is appended to a partial file
     # as soon as it exists, so a crash only loses the question in flight.
     partial_path = checkpoint_path(output_file)
+    # Fingerprint of the system prompt in use: a checkpoint written with a
+    # different prompt must not be resumed (answers would be mixed).
+    prompt_text = SYSTEM_PROMPT if use_retrieval else NO_RAG_SYSTEM_PROMPT
+    prompt_sha = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()[:12]
     run_config = {
         "knowledge_base": kb_name,
         "retrieval": use_retrieval,
+        "system_prompt_sha256": prompt_sha,
         "llm_model": llm_model,
         "top_k": top_k,
         "countries": list(countries),
@@ -589,6 +600,7 @@ def run_evaluation(
             "config": {
                 "knowledge_base": kb_name,
                 "retrieval": use_retrieval,
+                "system_prompt_sha256": prompt_sha,
                 "llm_model": llm_model,
                 "bert_model": bert_model,
                 "top_k": top_k,

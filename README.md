@@ -299,7 +299,16 @@ writes long answers: one request at a time ran at 0.3 questions/s on an RTX
 A4000.
 
 `--no-rag` uses the same instructions without the references to documents and
-sends the bare question (`NO_RAG_SYSTEM_PROMPT` in `src/generator.py`). The
+sends the bare question (`NO_RAG_SYSTEM_PROMPT` in `src/generator.py`). A first
+version of that prompt listed "English, Hindi, or Bengali" as possible
+languages; the base model, with no documents to anchor it, then answered
+English questions about Bangladesh in Bengali (and hit the token cap, since
+Bengali tokenizes badly). The test sets contain only English and Hindi, so the
+list was removed, and the answers generated with the first prompt (about 60
+questions of a partial run) were discarded, not scored. Each run's checkpoint
+and saved config now carry a fingerprint of the system prompt
+(`system_prompt_sha256`), and a checkpoint written with a different prompt is
+refused on resume. The
 fine-tuned model was trained only on prompts that contain retrieved documents,
 so its no-RAG run is out of distribution by design. `compare_runs.py` reports
 paired differences per question with bootstrap 95% confidence intervals over
