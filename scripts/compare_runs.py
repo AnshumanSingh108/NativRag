@@ -58,6 +58,30 @@ def _key(sample: Dict[str, Any]) -> str:
     return f"{sample['country']}:{sample['data_id']}"
 
 
+def writing_system(text: str) -> str:
+    """Rough language check by script: 'bengali', 'hindi' (Devanagari) or
+    'latin'. Enough to tell English from Hindi/Bengali answers; it is not a
+    language detector."""
+
+    bengali = sum(1 for ch in text if "ঀ" <= ch <= "৿")
+    hindi = sum(1 for ch in text if "ऀ" <= ch <= "ॿ")
+    if bengali > len(text) / 4:
+        return "bengali"
+    if hindi > len(text) / 4:
+        return "hindi"
+    return "latin"
+
+
+def language_match_rate(samples) -> float:
+    """Share of answers written in the same script as the question."""
+
+    ok = sum(
+        1 for s in samples
+        if writing_system(s["query"]) == writing_system(s["generated_answer"])
+    )
+    return ok / len(samples) if samples else float("nan")
+
+
 def load_runs(directory: Path) -> Dict[str, Dict[str, Dict[str, Any]]]:
     """Return {label: {question key: sample}} for the runs that exist."""
 
@@ -119,7 +143,7 @@ def build(runs, n_boot: int, seed: int):
         ["Run", "N"]
         + [name for _, name in METRICS]
         + [f"BERT-F1 {c.capitalize()}" for c in SUPPORTED_COUNTRIES]
-        + ["Capped"]
+        + ["Capped", "Same language"]
     )
     t1 = []
     for label, by_key in runs.items():
@@ -131,7 +155,10 @@ def build(runs, n_boot: int, seed: int):
                 f"{mean_of(samples, 'bert_f1', c):.4f}"
                 for c in SUPPORTED_COUNTRIES
             ]
-            + [str(sum(1 for s in samples if s.get("truncated")))]
+            + [
+                str(sum(1 for s in samples if s.get("truncated"))),
+                f"{100 * language_match_rate(samples):.1f}%",
+            ]
         )
 
     t2_header = (
@@ -207,7 +234,9 @@ def main():
     note = (
         "Differences are A - B over the same questions; brackets are paired "
         f"bootstrap 95% CIs ({args.bootstrap} resamples); * = interval "
-        "excludes 0. 'Capped' = answers cut at the 512-token cap."
+        "excludes 0. 'Capped' = answers cut at the 512-token cap. "
+        "'Same language' = share of answers written in the same script "
+        "(Latin / Devanagari / Bengali) as the question."
     )
     md = (
         "## Runs side by side\n\n"

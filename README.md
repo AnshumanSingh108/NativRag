@@ -31,13 +31,17 @@ benchmark paper is the source of the data and metrics, not a recipe to copy.
 
 **Plan.**
 - Done: steps 1-4, including the full evaluation of all 6,180 test questions
-  (results in section 4 and `evaluation_results/`).
-- Next: look into the repetition-loop failures (90 answers hit the token
-  cap, mostly Hindi; see section 4).
-- Open options, not decided: a base-`llama3.2` baseline on the same RAG setup
-  to show what fine-tuning adds; the Country PDF knowledge base as an extra
-  source; the paper's LLM-as-judge and human evaluation; Bangla coverage
-  (the current test sets contain only English and Hindi).
+  and the 2x2 ablation (fine-tuned vs base `llama3.2`, with vs without
+  retrieval); results in section 4 and `evaluation_results/`.
+- Next: look into the repetition-loop failures (90 fine-tuned answers hit the
+  token cap, mostly Hindi), and into why base `llama3.2` answers about 28% of
+  English questions in Hindi when retrieval returns Hindi documents (section 4).
+- Open options, not decided: controls that would tighten the base-model
+  comparison (base on the same Q8_0 quantization and chat template, a stronger
+  language instruction for the base prompt, repeated runs); the Country PDF
+  knowledge base as an extra source; the paper's LLM-as-judge and human
+  evaluation; Bangla coverage (the current test sets contain only English and
+  Hindi).
 
 ## Status
 
@@ -49,6 +53,7 @@ benchmark paper is the source of the data and metrics, not a recipe to copy.
 | Evaluation script and results tables | Done (checkpoint/resume, token cap, empty-answer handling) |
 | Full evaluation on all 6,180 test questions | **Done** on a rented RTX 3080 Ti (about 1 hour, about $0.36) |
 | Final results table | Done, see section 4 and `evaluation_results/qa_nativrag-finetuned_table.*` |
+| Ablations: base model, and no retrieval (3 more full runs) | **Done** on a rented RTX A4000, with a 4-way comparison in `evaluation_results/comparison.*` |
 
 ## How it works
 
@@ -391,8 +396,7 @@ Reading these numbers:
   training answer. Treat the 0.714 row as the closer estimate of answering from
   knowledge.
 - Hindi is the weakest (BERT-F1 0.716, BLEU 0.085) against about 0.75 for the
-  two English sets. We did not run a base-`llama3.2` baseline, so these numbers
-  do not show what fine-tuning added.
+  two English sets. What fine-tuning added is measured in the ablation below.
 - **Repetition loops.** 90 answers (1.5%) hit the 512-token cap: 80 of 2,745
   Hindi, 6 of 1,113 Bangladesh and 4 of 2,322 Qatar. They are degenerate
   ("lungi, lungi, lungi, ..."), average 1,032 characters against 157 for the
@@ -403,6 +407,83 @@ Reading these numbers:
 - Not comparable to the paper's tables: retrieval, a 3B model and a 512-token
   cap against its zero-shot Llama-3.1-8B setup; the paper's LLM-judge and
   human evaluations were not run.
+
+### Ablations: base model and no retrieval (same 6,180 questions)
+
+Four runs, all with temperature 0.3, a 512-token cap, top-5 retrieval where
+retrieval is used, and the same scoring. Files:
+`evaluation_results/<run>.json` and `<run>_table.md/.csv/.tex` for each, plus
+`comparison.md/.csv/.tex`.
+
+| Run | BERT-F1 | BLEU | ROUGE-1 | BERT-F1 Bangladesh / India / Qatar | Capped at 512 | Same language as question |
+|---|---|---|---|---|---|---|
+| Fine-tuned + RAG | **0.7363** | **0.1291** | **0.3054** | 0.7565 / 0.7160 / 0.7507 | 90 (1.5%) | 99.7% |
+| Fine-tuned, no RAG | 0.7045 | 0.0392 | 0.2287 | 0.7173 / 0.6910 / 0.7142 | 184 (3.0%) | 99.9% |
+| Base + RAG | 0.6482 | 0.0268 | 0.1377 | 0.6458 / 0.6460 / 0.6520 | 1353 (21.9%) | 84.4% |
+| Base, no RAG | 0.6318 | 0.0107 | 0.1157 | 0.6536 / 0.6052 / 0.6529 | 2757 (44.6%) | 100.0% |
+
+Paired differences per question (A minus B), BERT-F1 with a bootstrap 95%
+confidence interval over the test questions (all intervals exclude 0 unless
+noted):
+
+| Contrast | BERT-F1 difference | BLEU | ROUGE-1 |
+|---|---|---|---|
+| Fine-tuning effect, with RAG (fine-tuned + RAG vs base + RAG) | +0.088 [+0.086, +0.091] | +0.102 | +0.168 |
+| Fine-tuning effect, no RAG | +0.073 [+0.071, +0.074] | +0.029 | +0.113 |
+| RAG effect, fine-tuned model | +0.032 [+0.029, +0.034] | +0.090 | +0.077 |
+| RAG effect, base model | +0.016 [+0.015, +0.018] | +0.016 | +0.022 |
+
+What the ablation shows:
+- **Fine-tuning is the larger effect.** It adds about 0.07 BERT-F1 without
+  retrieval and 0.09 with it, and the difference is positive in every country.
+  Retrieval adds about 0.03 for the fine-tuned model, though much more on BLEU
+  and ROUGE.
+- **The base model barely benefits from retrieval** (+0.016), and not at all
+  on English: for Bangladesh the difference is -0.008 [-0.012, -0.004] and for
+  Qatar -0.001 (interval includes 0). It helps on Hindi (India, +0.041).
+- **Language following is a large difference.** The index mixes English and
+  Hindi answers, so retrieval often returns Hindi documents for an English
+  question. The fine-tuned model still answers in the question's language
+  (99.7%); base `llama3.2` answers 956 of 3,435 English questions (28%) in Hindi
+  or Bengali (84.4% overall). Without retrieval both models stay in the
+  question's language. For a multilingual chatbot this matters more than the
+  score gap suggests, and "same language" is measured by writing system
+  (Latin, Devanagari, Bengali), not by a language detector.
+- **The base model is very verbose.** 44.6% of its no-RAG answers (68% of the
+  Hindi ones) were cut at the 512-token cap. Its median answer is 1,062
+  characters against 225 for the references, and even its finished English
+  answers are about 6 times the reference length. Capped answers score within
+  about 0.016 BERT-F1 of finished ones (in Hindi the capped ones score slightly
+  higher), so the cap is not what lowers its score; the verbosity is, and part
+  of the fine-tuning effect is learning the short, reference-like answer style.
+
+What the comparison can and cannot claim. It is an "as deployed" comparison,
+not a tightly controlled one. Differences between the fine-tuned and base runs
+besides the weights:
+- **Prompt (RAG runs).** The fine-tuned model uses the standard prompt it was
+  trained on. Base `llama3.2` uses `--rag-prompt no-language-list`, the same
+  text without "The documents may be in English, Hindi, or Bengali": with the
+  standard prompt it answered English questions about Bangladesh in Bengali (379
+  of the first 643 answers). That first attempt was stopped and is not scored; its
+  answers are kept, clearly labelled, in
+  `evaluation_results/qa_llama3.2.original-prompt.PARTIAL-NOT-A-RESULT.jsonl`.
+  The base no-RAG run needed the same fix to its no-document prompt (see
+  above).
+- **Quantization and chat template.** The fine-tuned model is Q8_0 with the
+  training-format template; Ollama's `llama3.2` is Q4_K_M with its stock
+  template. Either could favor the fine-tuned model; their effect was not
+  measured.
+- **Single runs.** Temperature 0.3, one run per cell. The confidence intervals
+  cover which questions were sampled, not run-to-run randomness.
+- **Style and language.** Part of the fine-tuning effect is answer style
+  (brevity) and language discipline, not only knowledge.
+A tighter comparison would run the base model on the same quantization and
+template, try a stronger language instruction for it, and repeat each run. These
+are listed under "Open options" in the plan above and have not been run.
+
+Setup of these runs: a rented RTX A4000 (RunPod Community cloud, $0.17/hr), 8
+parallel requests to Ollama (`--workers 8`), about 4 hours in total including
+setup, about $0.70.
 
 Metrics per question: BERTScore precision / recall / F1
 (`bert-base-multilingual-cased`), ROUGE-1 F1 and sentence BLEU (0-1 scale,
@@ -463,7 +544,8 @@ The Country PDF knowledge base is built with
 - The registered model is Q8_0, not the exact trained bf16 weights. Its
   outputs were not compared against the unquantized merge.
 - The full-test-set numbers come from a single run at temperature 0.3, so
-  they would shift slightly on a rerun. There is no base-`llama3.2` baseline.
+  they would shift slightly on a rerun. The confidence intervals in the
+  comparison cover only the sampling of test questions, not that randomness.
 - About 1.5% of answers (mostly Hindi) are repetition loops cut at the 512-token
   cap; see section 4.
 - The chat template in `Modelfile` must stay in sync with
