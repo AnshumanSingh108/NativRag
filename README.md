@@ -87,6 +87,7 @@ question -> embed (multilingual mpnet) -> top-k retrieval from qa_kb/ (ChromaDB)
 | `scripts/evaluate.py` | Run RAG on the test set and score it |
 | `scripts/make_results_table.py` | Turn a run JSON into Markdown / CSV / LaTeX tables |
 | `scripts/compare_runs.py` | Side-by-side table of several runs plus paired bootstrap confidence intervals for the differences |
+| `scripts/build_output_comparison.py` | Reference answer next to the four approaches' answers, with scores, for a few test questions per country (table, LaTeX, JSON, CSV) |
 | `data/<country>/` | MultiNativQA `train` / `dev` / `test` splits |
 | `qa_documents/` | Processed train QA pairs used to build `qa_kb/` |
 | `qa_kb/`, `country_kb/` | ChromaDB stores (git-ignored, rebuilt by the build scripts) |
@@ -484,6 +485,35 @@ are listed under "Open options" in the plan above and have not been run.
 Setup of these runs: a rented RTX A4000 (RunPod Community cloud, $0.17/hr), 8
 parallel requests to Ollama (`--workers 8`), about 4 hours in total including
 setup, about $0.70.
+
+#### Example-level comparison (15 questions x 4 approaches)
+
+`python -m scripts.build_output_comparison` writes
+`evaluation_results/output_comparison.json` (full texts and scores),
+`.csv` (60 flat rows), `.md` (tables), `.tex` (standalone LaTeX document) and
+`_tables.tex` (the same tables without the preamble). For each of Qatar, India
+and Bangladesh, 5 test questions are drawn at random (seed 42, fixed before
+looking at any output and not re-drawn) and each is shown with its reference
+answer and the answer, BERT-P/R/F1, BLEU and ROUGE-1 of each approach: 3
+countries x 5 examples x 4 approaches = 60 comparisons. The scores are the
+per-question scores already stored in the run files, not recomputed. Answers
+are shortened to 500 characters in the `.md` and `.tex` tables (the JSON and
+CSV hold the full text).
+
+These 15 questions score slightly above the full test set for every approach
+(fine-tuned + RAG BERT-F1 0.744 against 0.736) with the same ranking, so they
+are reasonably typical, but 15 examples illustrate behavior and are not
+statistics. Things they show: for `bangladesh-2` the fine-tuned + RAG answer is
+identical to the reference (BERT-F1 1.000) because the reference text was in
+the retrieved documents; `india-3` is a repetition loop of the fine-tuned + RAG
+model (capped, BERT-F1 0.495); three English questions (`qatar-2`, `qatar-5`,
+`bangladesh-3`) get Hindi answers from base + RAG.
+
+The `.tex` needs XeLaTeX (or LuaLaTeX) with fonts that cover Devanagari and
+Bengali (Noto Serif Devanagari / Bengali are set in the preamble; change the
+names to installed fonts). It was not compiled on the machine that generated
+it (no LaTeX installation); its structure was checked by tests (balanced
+braces, 16 tables, correct column counts, special characters escaped).
 
 Metrics per question: BERTScore precision / recall / F1
 (`bert-base-multilingual-cased`), ROUGE-1 F1 and sentence BLEU (0-1 scale,
