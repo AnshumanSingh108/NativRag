@@ -106,6 +106,83 @@ def answer_in_context(
     )
 
 
+def sample_key(sample: Dict[str, Any]) -> str:
+    """Identify a test question across runs (data_id can repeat across
+    countries, so the country is part of the key)."""
+
+    return f"{sample.get('country')}:{sample.get('data_id')}"
+
+
+def checkpoint_path(output_file: Optional[str]) -> Optional[Path]:
+    """Partial-results file next to the output: <name>.partial.jsonl."""
+
+    if not output_file:
+        return None
+
+    return Path(output_file).with_suffix(".partial.jsonl")
+
+
+def start_checkpoint(path: Path, run_config: Dict[str, Any]) -> None:
+    """Create a new checkpoint file holding only the run settings."""
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"config": run_config}) + "\n")
+
+
+def load_checkpoint(
+    path: Path,
+    run_config: Dict[str, Any],
+) -> Dict[str, Dict[str, Any]]:
+    """
+    Read saved answers from a checkpoint file.
+
+    Raises ValueError if the file was written with different settings
+    (model, KB, top-k, countries, sample size), because mixing answers
+    from two setups would silently corrupt the results. A half-written
+    last line from a crash is dropped, and the file is rewritten so new
+    answers append cleanly.
+    """
+
+    with open(path, "r", encoding="utf-8") as f:
+        lines = f.read().split("\n")
+
+    try:
+        saved_config = json.loads(lines[0])["config"]
+    except (ValueError, KeyError, IndexError):
+        raise ValueError(
+            f"Checkpoint {path} has no readable header. "
+            f"Delete it or rerun with --fresh."
+        )
+
+    if saved_config != run_config:
+        raise ValueError(
+            f"Checkpoint {path} was written with different settings:\n"
+            f"  saved  : {saved_config}\n"
+            f"  current: {run_config}\n"
+            f"Use the same settings to resume, or rerun with --fresh "
+            f"to discard it."
+        )
+
+    done: Dict[str, Dict[str, Any]] = {}
+    for line in lines[1:]:
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            break  # half-written line from a crash
+        done[sample_key(record)] = record
+
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(json.dumps({"config": saved_config}) + "\n")
+        for record in done.values():
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    return done
+
+
 def get_kb_config(kb_name: str) -> tuple:
     """Return (db_path, collection_name) for the named KB."""
 
@@ -128,9 +205,15 @@ def run_evaluation(
     bert_model: str = BERT_SCORE_MODEL,
     llm_model: str = FINETUNED_LLM_MODEL,
     output_file: Optional[str] = "evaluation_results.json",
+    resume: bool = True,
 ):
     """
     Run RAG generation on test samples and calculate BERT-F1 scores.
+
+    Answers are checkpointed to <output>.partial.jsonl as they are
+    generated. Rerunning with the same settings resumes from there
+    (resume=False starts over). The checkpoint is deleted once the
+    final results file has been written with no failed questions.
     """
 
     try:
@@ -203,73 +286,155 @@ def run_evaluation(
     references: List[str] = []
     detailed_records: List[Dict[str, Any]] = []
 
+    # Checkpoint: every generated answer is appended to a partial file
+    # as soon as it exists, so a crash only loses the question in flight.
+    partial_path = checkpoint_path(output_file)
+    run_config = {
+        "knowledge_base": kb_name,
+        "llm_model": llm_model,
+        "top_k": top_k,
+        "countries": list(countries),
+        "sample_size": sample_size,
+    }
+    done: Dict[str, Dict[str, Any]] = {}
+    ckpt = None
+
+    if partial_path:
+        if resume and partial_path.exists():
+            try:
+                done = load_checkpoint(partial_path, run_config)
+            except ValueError as e:
+                logger.error(str(e))
+                return
+            logger.info(
+                f"Resuming: {len(done)} answers already saved in "
+                f"{partial_path}"
+            )
+        else:
+            if partial_path.exists():
+                logger.info(
+                    f"--fresh: discarding old checkpoint {partial_path}"
+                )
+            start_checkpoint(partial_path, run_config)
+        ckpt = open(partial_path, "a", encoding="utf-8")
+
+    failed = 0
+
     # 3. Generate answers
-    for idx, sample in enumerate(all_samples, 1):
-        query = (
-            sample.get("question")
-            or sample.get("input_query", "")
+    try:
+        for idx, sample in enumerate(all_samples, 1):
+            query = (
+                sample.get("question")
+                or sample.get("input_query", "")
+            )
+            ground_truth = sample.get("answer", "")
+            key = sample_key(sample)
+
+            if key in done:
+                record = done[key]
+                predictions.append(record["generated_answer"])
+                references.append(record["ground_truth"])
+                detailed_records.append(record)
+                continue
+
+            logger.info(
+                f"[{idx}/{len(all_samples)}] "
+                f"Query ({sample['country']}): {query[:70]}..."
+            )
+
+            ok = True
+            try:
+                retrieved_docs = retriever.retrieve(
+                    query, top_k=top_k
+                )
+                generated_answer = generator.generate(
+                    query, retrieved_docs
+                )
+            except Exception as e:
+                logger.error(
+                    f"Error generating answer for query "
+                    f"'{query}': {e}"
+                )
+                generated_answer = ""
+                retrieved_docs = []
+                ok = False
+                failed += 1
+
+            predictions.append(generated_answer)
+            references.append(ground_truth)
+
+            # Build source info (support both PDF and QA sources)
+            retrieved_sources = []
+            for doc in retrieved_docs:
+                meta = doc["metadata"]
+                source = meta.get(
+                    "source_file",
+                    meta.get("source_answer_url", ""),
+                )
+                retrieved_sources.append(source)
+
+            record = {
+                "data_id": sample.get("data_id"),
+                "country": sample.get("country"),
+                "query": query,
+                "ground_truth": ground_truth,
+                "generated_answer": generated_answer,
+                "retrieved_sources": retrieved_sources,
+                "answer_in_context": answer_in_context(
+                    ground_truth, retrieved_docs
+                ),
+            }
+            detailed_records.append(record)
+
+            # A failed question is NOT checkpointed, so a rerun retries
+            # it instead of reusing an empty answer.
+            if ckpt is not None and ok:
+                ckpt.write(json.dumps(record, ensure_ascii=False) + "\n")
+                ckpt.flush()
+    finally:
+        if ckpt is not None:
+            ckpt.close()
+
+    if failed:
+        logger.warning(
+            f"{failed} question(s) failed and were scored as empty "
+            f"answers. Rerun the same command to retry only those."
         )
-        ground_truth = sample.get("answer", "")
-
-        logger.info(
-            f"[{idx}/{len(all_samples)}] "
-            f"Query ({sample['country']}): {query[:70]}..."
-        )
-
-        try:
-            retrieved_docs = retriever.retrieve(
-                query, top_k=top_k
-            )
-            generated_answer = generator.generate(
-                query, retrieved_docs
-            )
-        except Exception as e:
-            logger.error(
-                f"Error generating answer for query "
-                f"'{query}': {e}"
-            )
-            generated_answer = ""
-            retrieved_docs = []
-
-        predictions.append(generated_answer)
-        references.append(ground_truth)
-
-        # Build source info (support both PDF and QA sources)
-        retrieved_sources = []
-        for doc in retrieved_docs:
-            meta = doc["metadata"]
-            source = meta.get(
-                "source_file",
-                meta.get("source_answer_url", ""),
-            )
-            retrieved_sources.append(source)
-
-        detailed_records.append({
-            "data_id": sample.get("data_id"),
-            "country": sample.get("country"),
-            "query": query,
-            "ground_truth": ground_truth,
-            "generated_answer": generated_answer,
-            "retrieved_sources": retrieved_sources,
-            "answer_in_context": answer_in_context(
-                ground_truth, retrieved_docs
-            ),
-        })
 
     # 4. Calculate BERTScore
     logger.info(
         f"Computing BERTScore using model: {bert_model}..."
     )
-    P, R, F1 = bert_score_fn(
-        cands=predictions,
-        refs=references,
-        model_type=bert_model,
-        verbose=True,
-    )
+    # bert_score crashes on an empty string with transformers 5
+    # (BertTokenizer has no build_inputs_with_special_tokens). An empty
+    # answer (failed or blank generation) or empty reference gets 0.0,
+    # and only the remaining pairs go to BERTScore.
+    p_scores = [0.0] * len(predictions)
+    r_scores = [0.0] * len(predictions)
+    f1_scores = [0.0] * len(predictions)
 
-    p_scores = P.numpy().tolist()
-    r_scores = R.numpy().tolist()
-    f1_scores = F1.numpy().tolist()
+    scorable = [
+        i for i, (pred, ref) in enumerate(zip(predictions, references))
+        if pred.strip() and ref.strip()
+    ]
+    skipped = len(predictions) - len(scorable)
+    if skipped:
+        logger.warning(
+            f"{skipped} pair(s) have an empty answer or reference and "
+            f"are scored 0.0 for BERTScore."
+        )
+
+    if scorable:
+        P, R, F1 = bert_score_fn(
+            cands=[predictions[i] for i in scorable],
+            refs=[references[i] for i in scorable],
+            model_type=bert_model,
+            verbose=True,
+        )
+        for pos, i in enumerate(scorable):
+            p_scores[i] = float(P[pos])
+            r_scores[i] = float(R[pos])
+            f1_scores[i] = float(F1[pos])
 
     for i, item in enumerate(detailed_records):
         item["bert_precision"] = float(p_scores[i])
@@ -402,6 +567,12 @@ def run_evaluation(
             f"Detailed evaluation saved to {out_path.resolve()}"
         )
 
+        # The results are safely on disk; drop the checkpoint, unless
+        # some questions failed (keep it so a rerun retries only those).
+        if partial_path and partial_path.exists() and not failed:
+            partial_path.unlink()
+            logger.info(f"Removed checkpoint {partial_path}")
+
 
 def main():
     parser = argparse.ArgumentParser(
@@ -468,6 +639,15 @@ def main():
         ),
     )
 
+    parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help=(
+            "Ignore and overwrite an existing checkpoint "
+            "(<output>.partial.jsonl) instead of resuming from it"
+        ),
+    )
+
     args = parser.parse_args()
 
     countries = (
@@ -499,6 +679,7 @@ def main():
         bert_model=args.bert_model,
         llm_model=llm_model,
         output_file=output_file,
+        resume=not args.fresh,
     )
 
 

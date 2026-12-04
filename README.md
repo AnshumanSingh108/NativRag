@@ -243,6 +243,23 @@ python -m scripts.evaluate --kb qa --sample-size 0 --llm-model nativrag-finetune
 documents are retrieved (default 5). `--output <path>` overrides the output
 file.
 
+**Checkpoint and resume.** Each generated answer is appended to
+`<output>.partial.jsonl` (for example
+`evaluation_results/qa_nativrag-finetuned.partial.jsonl`) as soon as it exists.
+If a run dies, rerun the same command and it skips every question already
+saved. The file records the run settings (model, KB, top-k, countries,
+sample size) and the script refuses to resume with different ones; use
+`--fresh` to discard the checkpoint and start over. A question whose
+generation fails is not checkpointed, so a rerun retries it. BERTScore, BLEU
+and ROUGE are computed once at the end, and the checkpoint is deleted after
+the final results file is written (it is kept if any question failed). A
+checkpoint does not know about changes to the model weights or the Modelfile
+template under the same model name, so use `--fresh` after changing those.
+
+**Empty answers.** An empty answer or reference is scored 0.0 for BERTScore
+and excluded from the BERTScore call, because `bert_score` 0.3.13 crashes on
+an empty string with `transformers` 5.
+
 **Speed.** Measured with the Q8_0 model on a CPU-only Windows PC, generation
 takes about 65-80 s per Hindi question and 15-20 s per English question. That
 is roughly 65 hours for the full 6,180 questions (an estimate from the 15-question
