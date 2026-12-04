@@ -81,6 +81,7 @@ question -> embed (multilingual mpnet) -> top-k retrieval from qa_kb/ (ChromaDB)
 | `scripts/merge_adapter.py` | Merge the LoRA adapter into the base model (CPU, low memory) |
 | `scripts/evaluate.py` | Run RAG on the test set and score it |
 | `scripts/make_results_table.py` | Turn a run JSON into Markdown / CSV / LaTeX tables |
+| `scripts/compare_runs.py` | Side-by-side table of several runs plus paired bootstrap confidence intervals for the differences |
 | `data/<country>/` | MultiNativQA `train` / `dev` / `test` splits |
 | `qa_documents/` | Processed train QA pairs used to build `qa_kb/` |
 | `qa_kb/`, `country_kb/` | ChromaDB stores (git-ignored, rebuilt by the build scripts) |
@@ -271,6 +272,32 @@ tries at temperature 0.3. Reference answers average about 35 words, so the cap
 is generous. Each sample records `truncated` (cut at the cap), and the
 summary reports `truncated_answers`; a high count would mean the cap is hiding
 a problem.
+
+**Ablations: base model and no retrieval.** The evaluation is a 2x2 design,
+fine-tuned vs base `llama3.2`, with vs without retrieval, on the same 6,180
+questions, temperature 0.3 and 512-token cap:
+
+```bash
+# with retrieval (default); the base model is Ollama's llama3.2 (Q4_K_M)
+python -m scripts.evaluate --kb qa --sample-size 0 --llm-model nativrag-finetuned
+python -m scripts.evaluate --kb qa --sample-size 0 --llm-model llama3.2
+# without retrieval: no KB, no documents (output norag_<model>.json)
+python -m scripts.evaluate --no-rag --sample-size 0 --llm-model nativrag-finetuned
+python -m scripts.evaluate --no-rag --sample-size 0 --llm-model llama3.2
+
+python -m scripts.make_results_table --input evaluation_results/<run>.json   # per run
+python -m scripts.compare_runs     # evaluation_results/comparison.md/.csv/.tex
+```
+
+`--no-rag` uses the same instructions without the references to documents and
+sends the bare question (`NO_RAG_SYSTEM_PROMPT` in `src/generator.py`). The
+fine-tuned model was trained only on prompts that contain retrieved documents,
+so its no-RAG run is out of distribution by design. `compare_runs.py` reports
+paired differences per question with bootstrap 95% confidence intervals over
+the test questions; it does not capture run-to-run randomness from temperature
+0.3 (one run per cell). The base model runs with its own stock chat template
+and a Q4_K_M quantization, against the training-format template and Q8_0 for
+the fine-tuned model, so the base comparison also includes those differences.
 
 **Empty answers.** An empty answer or reference is scored 0.0 for BERTScore
 and excluded from the BERTScore call, because `bert_score` 0.3.13 crashes on

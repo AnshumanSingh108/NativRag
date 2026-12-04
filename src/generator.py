@@ -65,6 +65,30 @@ def build_messages(query, retrieved_documents):
     ]
 
 
+# Prompt for the "no retrieval" ablation: the same instructions without the
+# references to reference documents, and the question on its own.
+NO_RAG_SYSTEM_PROMPT = (
+    "You are a knowledgeable and helpful assistant that answers "
+    "questions about countries, their laws, constitutions, culture, "
+    "and civic procedures.\n\n"
+    "Instructions:\n"
+    "- Give a clear, detailed, and helpful answer.\n"
+    "- The question may be in English, Hindi, or Bengali. "
+    "Answer in the same language as the user's question.\n"
+    "- If the answer involves step-by-step instructions, "
+    "present them clearly."
+)
+
+
+def build_messages_no_rag(query):
+    """Build the system + user chat messages for one question, no documents."""
+
+    return [
+        {"role": "system", "content": NO_RAG_SYSTEM_PROMPT},
+        {"role": "user", "content": f"Question: {query}"},
+    ]
+
+
 def _installed_models():
     """Return the set of model names Ollama has installed."""
 
@@ -143,6 +167,26 @@ class Generator:
         response = ollama.chat(
             model=self.model_name,
             messages=build_messages(query, retrieved_documents),
+            options={
+                "temperature": self.temperature,
+                "num_predict": self.max_new_tokens,
+            },
+        )
+        self.last_done_reason = response.get("done_reason")
+
+        return response["message"]["content"]
+
+    def generate_without_retrieval(self, query):
+        """
+        Answer a question from the model alone (no retrieved documents).
+
+        Used for the "no RAG" ablation. Same temperature and token cap as
+        generate().
+        """
+
+        response = ollama.chat(
+            model=self.model_name,
+            messages=build_messages_no_rag(query),
             options={
                 "temperature": self.temperature,
                 "num_predict": self.max_new_tokens,

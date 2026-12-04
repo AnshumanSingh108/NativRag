@@ -133,19 +133,28 @@ def main():
     samples = run["samples"]
     header, rows, s_header, s_rows = build_tables(samples)
 
-    caption = (
-        f"RAG QA results on {len(samples)} test samples "
-        f"(KB:{cfg['knowledge_base']}, model: {cfg['llm_model']}, "
-        f"top-k: {cfg['top_k']}, BERTScore: {cfg['bert_model']})."
-    )
+    # Runs written before the no-RAG ablation existed have no "retrieval" key.
+    retrieval = cfg.get("retrieval", True)
+
+    if retrieval:
+        caption = (
+            f"RAG QA results on {len(samples)} test samples "
+            f"(KB: {cfg['knowledge_base']}, model: {cfg['llm_model']}, "
+            f"top-k: {cfg['top_k']}, BERTScore: {cfg['bert_model']})."
+        )
+    else:
+        caption = (
+            f"No-retrieval QA results on {len(samples)} test samples "
+            f"(model: {cfg['llm_model']}, BERTScore: {cfg['bert_model']})."
+        )
 
     stem = args.input.with_suffix("")
-    md = (
-        f"## {caption}\n\n"
-        f"{to_markdown(header, rows)}\n\n"
-        f"### Overall, by retrieval of the reference answer\n\n"
-        f"{to_markdown(s_header, s_rows)}\n"
-    )
+    md = f"## {caption}\n\n{to_markdown(header, rows)}\n"
+    if retrieval:
+        md += (
+            f"\n### Overall, by retrieval of the reference answer\n\n"
+            f"{to_markdown(s_header, s_rows)}\n"
+        )
     Path(f"{stem}_table.md").write_text(md, encoding="utf-8")
 
     with open(
@@ -154,16 +163,19 @@ def main():
         writer = csv.writer(f)
         writer.writerow(header)
         writer.writerows(rows)
-        writer.writerow([])
-        writer.writerow(s_header)
-        writer.writerows(s_rows)
+        if retrieval:
+            writer.writerow([])
+            writer.writerow(s_header)
+            writer.writerows(s_rows)
 
-    tex = to_latex(header, rows, caption, "tab:results") + "\n" + to_latex(
-        s_header,
-        s_rows,
-        "Overall scores by whether the reference answer was retrieved.",
-        "tab:results-context",
-    )
+    tex = to_latex(header, rows, caption, "tab:results")
+    if retrieval:
+        tex += "\n" + to_latex(
+            s_header,
+            s_rows,
+            "Overall scores by whether the reference answer was retrieved.",
+            "tab:results-context",
+        )
     Path(f"{stem}_table.tex").write_text(tex, encoding="utf-8")
 
     print(md)

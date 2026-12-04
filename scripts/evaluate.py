@@ -206,9 +206,13 @@ def run_evaluation(
     llm_model: str = FINETUNED_LLM_MODEL,
     output_file: Optional[str] = "evaluation_results.json",
     resume: bool = True,
+    use_retrieval: bool = True,
 ):
     """
-    Run RAG generation on test samples and calculate BERT-F1 scores.
+    Run generation on test samples and calculate BERT-F1, BLEU, ROUGE-1.
+
+    With use_retrieval=False the model answers from its own knowledge
+    (no KB, no retrieved documents): the "no RAG" ablation.
 
     Answers are checkpointed to <output>.partial.jsonl as they are
     generated. Rerunning with the same settings resumes from there
@@ -225,41 +229,51 @@ def run_evaluation(
         )
         return
 
-    # 1. Initialize RAG components
-    db_path, collection_name = get_kb_config(kb_name)
-
-    logger.info(f"Using KB: {kb_name} ({db_path})")
+    # 1. Initialize components
     logger.info(f"Using LLM: {llm_model}")
+    retriever = None
 
-    logger.info("Initializing Embedding Model...")
-    embedding_model = EmbeddingModel()
+    if use_retrieval:
+        db_path, collection_name = get_kb_config(kb_name)
 
-    logger.info(f"Connecting to ChromaDB ({collection_name})...")
-    vector_store = VectorStore(
-        db_path=db_path,
-        collection_name=collection_name,
-    )
+        logger.info(f"Using KB: {kb_name} ({db_path})")
 
-    doc_count = vector_store.count()
-    logger.info(f"Connected to ChromaDB with {doc_count} documents.")
+        logger.info("Initializing Embedding Model...")
+        embedding_model = EmbeddingModel()
 
-    if doc_count == 0:
-        if kb_name == "country_pdf":
-            logger.error(
-                "Country KB is empty! "
-                "Run 'python -m scripts.build_country_kb' first."
-            )
-        else:
-            logger.error(
-                "QA-pair KB is empty! "
-                "Run 'python -m scripts.build_qa_kb' first."
-            )
-        return
+        logger.info(f"Connecting to ChromaDB ({collection_name})...")
+        vector_store = VectorStore(
+            db_path=db_path,
+            collection_name=collection_name,
+        )
 
-    retriever = Retriever(
-        vector_store=vector_store,
-        embedding_model=embedding_model,
-    )
+        doc_count = vector_store.count()
+        logger.info(f"Connected to ChromaDB with {doc_count} documents.")
+
+        if doc_count == 0:
+            if kb_name == "country_pdf":
+                logger.error(
+                    "Country KB is empty! "
+                    "Run 'python -m scripts.build_country_kb' first."
+                )
+            else:
+                logger.error(
+                    "QA-pair KB is empty! "
+                    "Run 'python -m scripts.build_qa_kb' first."
+                )
+            return
+
+        retriever = Retriever(
+            vector_store=vector_store,
+            embedding_model=embedding_model,
+        )
+    else:
+        kb_name = "none"
+        logger.info(
+            "Retrieval disabled (no-RAG ablation): the model answers "
+            "from its own knowledge."
+        )
+
     generator = Generator(model_name=llm_model)
 
     # 2. Collect test samples
@@ -291,6 +305,7 @@ def run_evaluation(
     partial_path = checkpoint_path(output_file)
     run_config = {
         "knowledge_base": kb_name,
+        "retrieval": use_retrieval,
         "llm_model": llm_model,
         "top_k": top_k,
         "countries": list(countries),
@@ -345,12 +360,18 @@ def run_evaluation(
             ok = True
             truncated = False
             try:
-                retrieved_docs = retriever.retrieve(
-                    query, top_k=top_k
-                )
-                generated_answer = generator.generate(
-                    query, retrieved_docs
-                )
+                if use_retrieval:
+                    retrieved_docs = retriever.retrieve(
+                        query, top_k=top_k
+                    )
+                    generated_answer = generator.generate(
+                        query, retrieved_docs
+                    )
+                else:
+                    retrieved_docs = []
+                    generated_answer = (
+                        generator.generate_without_retrieval(query)
+                    )
                 # "length" = cut off at the max-new-tokens cap
                 truncated = (
                     getattr(generator, "last_done_reason", None)
@@ -520,10 +541,13 @@ def run_evaluation(
             f"{len(scores):>8}"
         )
     print("-" * 60)
-    print("BERT-F1 by whether the reference answer was retrieved:")
-    for label, scores in overlap_f1.items():
-        mean = f"{np.mean(scores):.4f}" if scores else "   n/a"
-        print(f"  - {label:<22}: {mean} (n={len(scores)})")
+    if use_retrieval:
+        print("BERT-F1 by whether the reference answer was retrieved:")
+        for label, scores in overlap_f1.items():
+            mean = f"{np.mean(scores):.4f}" if scores else "   n/a"
+            print(f"  - {label:<22}: {mean} (n={len(scores)})")
+    else:
+        print("No retrieval: the answer_in_context split does not apply.")
     print("=" * 60)
 
     # 7. Save results to disk
@@ -533,6 +557,7 @@ def run_evaluation(
         result_payload = {
             "config": {
                 "knowledge_base": kb_name,
+                "retrieval": use_retrieval,
                 "llm_model": llm_model,
                 "bert_model": bert_model,
                 "top_k": top_k,
@@ -650,6 +675,15 @@ def main():
     )
 
     parser.add_argument(
+        "--no-rag",
+        action="store_true",
+        help=(
+            "Ablation: answer from the model alone, with no knowledge "
+            "base and no retrieved documents. Output defaults to "
+            "evaluation_results/norag_<model>.json"
+        ),
+    )
+    parser.add_argument(
         "--fresh",
         action="store_true",
         help=(
@@ -676,9 +710,10 @@ def main():
     else:
         llm_model = resolve_model(FINETUNED_LLM_MODEL)
 
+    prefix = "norag" if args.no_rag else args.kb
     output_file = args.output or str(
         EVALUATION_RESULTS_DIR
-        / f"{args.kb}_{llm_model.replace(':', '-')}.json"
+        / f"{prefix}_{llm_model.replace(':', '-')}.json"
     )
 
     run_evaluation(
@@ -690,6 +725,7 @@ def main():
         llm_model=llm_model,
         output_file=output_file,
         resume=not args.fresh,
+        use_retrieval=not args.no_rag,
     )
 
 
